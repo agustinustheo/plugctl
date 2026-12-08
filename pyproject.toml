@@ -1,0 +1,9 @@
+[project]
+name = "plugctl"
+version = "0.1.0"
+description = "Local-only Tuya v3.5 smart plug CLI and SQLite power logger"
+requires-python = ">=3.9"
+dependencies = [
+    "tinytuya>=1.15.0",
+    "cryptography>=42.0.0",
+]
