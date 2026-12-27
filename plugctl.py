@@ -228,14 +228,19 @@ def esphome_status(dev: dict[str, Any], timeout: float) -> dict[str, Any]:
         led = get("select", "led")
     except urllib.error.HTTPError:
         led = ""
-    energy_wh = get("sensor", "energy")
+    values = {key: get("sensor", key) for key in ("power", "current", "voltage", "energy")}
+    # After a restart the meter has no reading yet: the value is missing or NaN.
+    # Report an error, so that no false 0 W sample goes into the database.
+    missing = [k for k, v in values.items() if not isinstance(v, (int, float)) or v != v]
+    if missing:
+        return {"Error": f"ESPHome sensors have no reading yet: {', '.join(missing)}"}
     return {
         "dps": {
             DP_SWITCH: bool(get("switch", "switch")),
-            DP_POWER_W: round(float(get("sensor", "power") or 0) * 10),
-            DP_CURRENT_MA: round(float(get("sensor", "current") or 0) * 1000),
-            DP_VOLTAGE_V: round(float(get("sensor", "voltage") or 0) * 10),
-            DP_ENERGY_KWH: round(float(energy_wh or 0)),  # Wh = kWh scale 3
+            DP_POWER_W: round(values["power"] * 10),
+            DP_CURRENT_MA: round(values["current"] * 1000),
+            DP_VOLTAGE_V: round(values["voltage"] * 10),
+            DP_ENERGY_KWH: round(values["energy"]),  # Wh = kWh scale 3
             DP_LIGHT_MODE: led or "",
         }
     }

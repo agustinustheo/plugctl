@@ -234,6 +234,12 @@ class ESPHomeTests(unittest.TestCase):
         self.assertEqual(row["backend"], "esphome")
         self.assertFalse(row["calibrated"])
 
+    def test_a_sensor_without_a_reading_gives_an_error_and_no_sample(self):
+        FakeESPHome.state["/sensor/Voltage"] = None
+        row = plugctl.query_one(1, self.dev, timeout=2.0, retries=1)
+        self.assertFalse(row["ok"])
+        self.assertIn("voltage", row["error"])
+
     def test_off_on_and_toggle_change_the_relay(self):
         self.assertFalse(plugctl.set_dps_one(1, self.dev, {plugctl.DP_SWITCH: False}, 2.0, 1)["on"])
         self.assertTrue(plugctl.set_dps_one(1, self.dev, {plugctl.DP_SWITCH: True}, 2.0, 1)["on"])
