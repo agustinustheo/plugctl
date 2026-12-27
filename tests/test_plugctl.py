@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import http.server
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.dont_write_bytecode = True
@@ -153,6 +156,131 @@ class PlugctlTests(unittest.TestCase):
             self.assertNotIn("fedcba9876543210", out)
             parsed = json.loads(out)
             self.assertEqual(len(parsed), 2)
+
+
+class FakeESPHome(http.server.BaseHTTPRequestHandler):
+    """Answers like the ESPHome web_server REST API of one plug."""
+
+    state = {}
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        from urllib.parse import unquote
+        path = unquote(self.path)
+        if path in self.state:
+            self._send(200, {"id": path.lstrip("/"), "value": self.state[path]})
+        else:
+            self._send(404, {})
+
+    def do_POST(self):
+        from urllib.parse import unquote
+        path = unquote(self.path)
+        relay = "/switch/Power Outlet"
+        actions = {relay + "/turn_on": True, relay + "/turn_off": False}
+        if path in actions:
+            self.state[relay] = actions[path]
+        elif path == relay + "/toggle":
+            self.state[relay] = not self.state[relay]
+        else:
+            self._send(404, {})
+            return
+        self._send(200, {})
+
+
+class ESPHomeTests(unittest.TestCase):
+    def setUp(self):
+        FakeESPHome.state = {
+            "/switch/Power Outlet": True,
+            "/sensor/Power": 13.04,
+            "/sensor/Current": 0.118,
+            "/sensor/Voltage": 326.14,
+            "/sensor/Energy": 2.6,
+            "/select/LED Mode": "Off",
+        }
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeESPHome)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.dev = {
+            "alias": "plug1",
+            "name": "Desk Plug",
+            "id": "dev-id-1",
+            "ip": f"127.0.0.1:{self.server.server_address[1]}",
+            "backend": "esphome",
+            "calibrated": False,
+        }
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_status_reads_the_sensors_and_marks_the_meter_uncalibrated(self):
+        row = plugctl.query_one(1, self.dev, timeout=2.0, retries=1)
+        self.assertTrue(row["ok"])
+        self.assertTrue(row["on"])
+        self.assertEqual(row["power_w"], 13.0)
+        self.assertEqual(row["current_ma"], 118)
+        self.assertEqual(row["voltage_v"], 326.1)
+        self.assertEqual(row["energy_kwh"], 0.003)
+        self.assertEqual(row["led_mode"], "Off")
+        self.assertEqual(row["backend"], "esphome")
+        self.assertFalse(row["calibrated"])
+
+    def test_off_on_and_toggle_change_the_relay(self):
+        self.assertFalse(plugctl.set_dps_one(1, self.dev, {plugctl.DP_SWITCH: False}, 2.0, 1)["on"])
+        self.assertTrue(plugctl.set_dps_one(1, self.dev, {plugctl.DP_SWITCH: True}, 2.0, 1)["on"])
+        self.assertFalse(plugctl.toggle_one(1, self.dev, 2.0, 1)["on"])
+
+    def test_tuya_only_settings_are_refused(self):
+        row = plugctl.set_dps_one(1, self.dev, {plugctl.DP_COUNTDOWN: 60}, 2.0, 1)
+        self.assertFalse(row["ok"])
+        self.assertIn("not supported", row["error"])
+
+    def test_an_unreachable_plug_gives_an_error_row(self):
+        self.dev["ip"] = "127.0.0.1:9"
+        row = plugctl.query_one(1, self.dev, timeout=1.0, retries=1)
+        self.assertFalse(row["ok"])
+        self.assertIn("ESPHome request failed", row["error"])
+
+
+class CalibrationStorageTests(unittest.TestCase):
+    def test_an_old_database_gets_the_calibrated_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "power.db"
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "CREATE TABLE samples (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, "
+                "device_id TEXT NOT NULL, alias TEXT NOT NULL, name TEXT NOT NULL, is_on INTEGER NOT NULL, "
+                "power_w REAL NOT NULL, current_ma INTEGER NOT NULL, voltage_v REAL NOT NULL)"
+            )
+            conn.execute("INSERT INTO samples VALUES (NULL, 1.0, 'dev-id-1', 'plug1', 'Desk Plug', 1, 10.0, 50, 220.0)")
+            conn.commit()
+            conn.close()
+            plugctl.open_db(db).close()
+            conn = sqlite3.connect(db)
+            self.assertEqual(conn.execute("SELECT calibrated FROM samples").fetchall(), [(1,)])
+            conn.close()
+
+    def test_usage_counts_the_uncalibrated_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "power.db"
+            t0 = 1_700_000_000.0
+            for step in range(4):
+                plugctl.insert_samples(db, [{
+                    "ok": True, "id": "dev-id-1", "alias": "plug1", "name": "Desk Plug", "on": True,
+                    "power_w": 10.0, "current_ma": 50, "voltage_v": 220.0, "calibrated": step < 2,
+                }], ts=t0 + step * 30.0)
+            report = plugctl.query_usage_local(db, [(1, SAMPLE_DEVICES[0])], t0, t0 + 200.0)
+            self.assertEqual(report["devices"][0]["samples"], 4)
+            self.assertEqual(report["devices"][0]["uncalibrated_samples"], 2)
 
 
 if __name__ == "__main__":

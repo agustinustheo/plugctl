@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""plugctl - Local-only Tuya v3.5 smart plug CLI and SQLite power logger."""
+"""plugctl - Local-only smart plug CLI and SQLite power logger (Tuya v3.5 and ESPHome)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +46,16 @@ DP_LIGHT_MODE = "39"      # "relay" | "pos" | "none"
 DP_CHILD_LOCK = "40"      # bool
 DP_OVERCHARGE = "51"      # bool
 
+# Default entity names of an ESPHome plug with the web_server component.
+ESPHOME_ENTITIES = {
+    "switch": "Power Outlet",
+    "power": "Power",
+    "current": "Current",
+    "voltage": "Voltage",
+    "energy": "Energy",
+    "led": "LED Mode",
+}
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,7 +66,8 @@ CREATE TABLE IF NOT EXISTS samples (
     is_on INTEGER NOT NULL,
     power_w REAL NOT NULL,
     current_ma INTEGER NOT NULL,
-    voltage_v REAL NOT NULL
+    voltage_v REAL NOT NULL,
+    calibrated INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_samples_dev_ts ON samples (device_id, ts);
 CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples (ts);
@@ -182,6 +196,66 @@ def make_client(dev: dict[str, Any], timeout: float):
     return client
 
 
+def backend(dev: dict[str, Any]) -> str:
+    return str(dev.get("backend", "tuya")).lower()
+
+
+def is_calibrated(dev: dict[str, Any]) -> bool:
+    """False when the meter of the plug is not calibrated (devices.json "calibrated": false)."""
+    return bool(dev.get("calibrated", True))
+
+
+def esphome_request(dev: dict[str, Any], kind: str, entity: str, action: str | None, timeout: float) -> dict[str, Any]:
+    """GET (action None) or POST one entity of the ESPHome web_server REST API."""
+    path = f"/{kind}/{urllib.parse.quote(entity)}"
+    if action:
+        path += f"/{action}"
+    req = urllib.request.Request(
+        f"http://{dev['ip']}{path}",
+        method="POST" if action else "GET",
+        data=b"" if action else None,
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read()
+    return json.loads(body) if body.strip() else {}
+
+
+def esphome_status(dev: dict[str, Any], timeout: float) -> dict[str, Any]:
+    """Read an ESPHome plug and return the same raw shape as a Tuya status: {"dps": {...}}."""
+    names = {**ESPHOME_ENTITIES, **dev.get("entities", {})}
+    get = lambda kind, key: esphome_request(dev, kind, names[key], None, timeout).get("value")
+    try:
+        led = get("select", "led")
+    except urllib.error.HTTPError:
+        led = ""
+    energy_wh = get("sensor", "energy")
+    return {
+        "dps": {
+            DP_SWITCH: bool(get("switch", "switch")),
+            DP_POWER_W: round(float(get("sensor", "power") or 0) * 10),
+            DP_CURRENT_MA: round(float(get("sensor", "current") or 0) * 1000),
+            DP_VOLTAGE_V: round(float(get("sensor", "voltage") or 0) * 10),
+            DP_ENERGY_KWH: round(float(energy_wh or 0)),  # Wh = kWh scale 3
+            DP_LIGHT_MODE: led or "",
+        }
+    }
+
+
+def esphome_call(fn) -> dict[str, Any]:
+    """Run an ESPHome request and turn a network or JSON error into a Tuya-style error."""
+    try:
+        return fn()
+    except (OSError, ValueError) as exc:
+        return {"Error": f"ESPHome request failed: {exc}"}
+
+
+def esphome_switch(dev: dict[str, Any], action: str, timeout: float) -> dict[str, Any]:
+    """POST turn_on, turn_off or toggle to the relay, then read the plug again."""
+    names = {**ESPHOME_ENTITIES, **dev.get("entities", {})}
+    esphome_request(dev, "switch", names["switch"], action, timeout)
+    return esphome_status(dev, timeout)
+
+
 def with_retry(fn, retries: int = 3, delay: float = 0.35):
     last_err: Any = None
     for attempt in range(1, retries + 1):
@@ -210,6 +284,8 @@ def parse_status(idx: int, dev: dict[str, Any], raw: Any) -> dict[str, Any]:
         "id": dev["id"],
         "ip": dev["ip"],
         "mac": dev.get("mac", ""),
+        "backend": backend(dev),
+        "calibrated": is_calibrated(dev),
     }
     if not isinstance(raw, dict) or "dps" not in raw:
         base["ok"] = False
@@ -236,6 +312,8 @@ def parse_status(idx: int, dev: dict[str, Any], raw: Any) -> dict[str, Any]:
 
 def query_one(idx: int, dev: dict[str, Any], timeout: float, retries: int) -> dict[str, Any]:
     def _call():
+        if backend(dev) == "esphome":
+            return esphome_call(lambda: esphome_status(dev, timeout))
         client = make_client(dev, timeout)
         return client.status()
 
@@ -251,6 +329,11 @@ def set_dps_one(
     retries: int,
 ) -> dict[str, Any]:
     def _call():
+        if backend(dev) == "esphome":
+            if set(payload) != {DP_SWITCH}:
+                return {"Error": "not supported by the ESPHome backend (only on and off)"}
+            action = "turn_on" if payload[DP_SWITCH] else "turn_off"
+            return esphome_call(lambda: esphome_switch(dev, action, timeout))
         client = make_client(dev, timeout)
         res = client.set_multiple_values(payload) if len(payload) > 1 else client.set_value(
             next(iter(payload.keys())), next(iter(payload.values()))
@@ -265,6 +348,8 @@ def set_dps_one(
 
 def toggle_one(idx: int, dev: dict[str, Any], timeout: float, retries: int) -> dict[str, Any]:
     def _call():
+        if backend(dev) == "esphome":
+            return esphome_call(lambda: esphome_switch(dev, "toggle", timeout))
         client = make_client(dev, timeout)
         st = client.status()
         if not isinstance(st, dict) or "dps" not in st:
@@ -296,6 +381,10 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.executescript(SCHEMA_SQL)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(samples)")}
+    if "calibrated" not in cols:
+        conn.execute("ALTER TABLE samples ADD COLUMN calibrated INTEGER NOT NULL DEFAULT 1")
+        conn.commit()
     return conn
 
 
@@ -308,8 +397,8 @@ def insert_samples(db_path: Path, rows: list[dict[str, Any]], ts: float | None =
     try:
         conn.executemany(
             """
-            INSERT INTO samples (ts, device_id, alias, name, is_on, power_w, current_ma, voltage_v)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO samples (ts, device_id, alias, name, is_on, power_w, current_ma, voltage_v, calibrated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -321,6 +410,7 @@ def insert_samples(db_path: Path, rows: list[dict[str, Any]], ts: float | None =
                     float(r["power_w"]),
                     int(r["current_ma"]),
                     float(r["voltage_v"]),
+                    1 if r.get("calibrated", True) else 0,
                 )
                 for r in ok_rows
             ],
@@ -469,9 +559,12 @@ def query_usage_local(
                 (dev["id"], start_ts, end_ts),
             )
             samples = cur.fetchall()
-            results.append(
-                summarize_device_samples(idx, dev, samples, max_gap_s=max_gap_s, rate=rate, currency=currency)
-            )
+            summary = summarize_device_samples(idx, dev, samples, max_gap_s=max_gap_s, rate=rate, currency=currency)
+            summary["uncalibrated_samples"] = conn.execute(
+                "SELECT COUNT(*) FROM samples WHERE device_id = ? AND ts >= ? AND ts <= ? AND calibrated = 0",
+                (dev["id"], start_ts, end_ts),
+            ).fetchone()[0]
+            results.append(summary)
     finally:
         conn.close()
 
@@ -545,11 +638,16 @@ def print_usage_report(report: dict[str, Any]) -> None:
     total_kwh = 0.0
     total_cost = 0.0
     currency = ""
+    uncalibrated = False
     for d in devs:
         total_kwh += d["kwh"]
+        mark = ""
+        if d.get("uncalibrated_samples"):
+            mark = " *"
+            uncalibrated = True
         row = [
             str(d["index"]),
-            d["alias"],
+            d["alias"] + mark,
             d["name"],
             f"{d['kwh']:.4f} kWh",
             f"{d['avg_w']:.1f} W",
@@ -582,6 +680,8 @@ def print_usage_report(report: dict[str, Any]) -> None:
         if show_cost:
             summary += f"  ({format_cost(total_cost, currency)})"
         print(summary)
+    if uncalibrated:
+        print("\n* Some readings in this window come from an uncalibrated meter.")
 
 
 # --- Status / list / config display ---
@@ -589,6 +689,7 @@ def print_usage_report(report: dict[str, Any]) -> None:
 def print_table(rows: list[dict[str, Any]]) -> None:
     headers = ["#", "Alias", "Name", "IP", "State", "Power", "Current", "Voltage", "Power-On", "LED", "Lock"]
     body = []
+    uncalibrated = False
     for r in rows:
         if not r.get("ok"):
             body.append([
@@ -608,9 +709,13 @@ def print_table(rows: list[dict[str, Any]]) -> None:
             state = "ON" if r["on"] else "OFF"
             if r["countdown_s"] > 0:
                 state += f" ({r['countdown_s']}s)"
+            mark = ""
+            if not r.get("calibrated", True):
+                mark = " *"
+                uncalibrated = True
             body.append([
                 str(r["index"]),
-                r["alias"],
+                r["alias"] + mark,
                 r["name"],
                 r["ip"],
                 state,
@@ -619,7 +724,7 @@ def print_table(rows: list[dict[str, Any]]) -> None:
                 f"{r['voltage_v']:.1f} V",
                 str(r["power_on_state"]),
                 str(r["led_mode"]),
-                "on" if r["child_lock"] else "off",
+                "-" if r.get("backend") == "esphome" else ("on" if r["child_lock"] else "off"),
             ])
 
     widths = [len(h) for h in headers]
@@ -634,6 +739,8 @@ def print_table(rows: list[dict[str, Any]]) -> None:
     print("  ".join("-" * w for w in widths))
     for row in body:
         print(fmt(row))
+    if uncalibrated:
+        print("\n* Uncalibrated meter: power, current and voltage are not exact.")
 
 
 def cmd_list(devices: list[dict[str, Any]], as_json: bool) -> int:
@@ -645,15 +752,17 @@ def cmd_list(devices: list[dict[str, Any]], as_json: bool) -> int:
             "ip": dev.get("ip", ""),
             "mac": dev.get("mac", ""),
             "id": dev.get("id", ""),
-            "version": dev.get("version", "3.5"),
+            "backend": backend(dev),
+            "version": dev.get("version", "3.5") if backend(dev) == "tuya" else "",
+            "calibrated": is_calibrated(dev),
         }
         for idx, dev in enumerate(devices, start=1)
     ]
     if as_json:
         print(json.dumps(safe, indent=2))
         return 0
-    headers = ["#", "Alias", "Name", "IP", "MAC", "Device ID"]
-    rows = [[str(d["index"]), d["alias"], d["name"], d["ip"], d["mac"], d["id"]] for d in safe]
+    headers = ["#", "Alias", "Name", "IP", "MAC", "Device ID", "Backend"]
+    rows = [[str(d["index"]), d["alias"], d["name"], d["ip"], d["mac"], d["id"], d["backend"]] for d in safe]
     widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
     print("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)))
     print("  ".join("-" * w for w in widths))
@@ -726,7 +835,7 @@ def cmd_daemon(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="plugctl",
-        description="Local-only offline CLI and SQLite power logger for Tuya v3.5 smart plugs.",
+        description="Local-only offline CLI and SQLite power logger for Tuya v3.5 and ESPHome smart plugs.",
     )
     parser.add_argument("--config", help="Path to devices.json (default: ~/.config/plugctl/devices.json)")
     parser.add_argument("--timeout", type=float, default=4.0, help="Per-attempt socket timeout in seconds (default: 4.0)")
