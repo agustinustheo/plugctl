@@ -1,8 +1,17 @@
-# plugctl
+<div align="center">
+  <img src="docs/logo.svg" alt="plugctl logo" width="88" height="88" />
+  <h1>plugctl</h1>
+  <p>Control smart plugs and log their power use from the command line, without the cloud.</p>
+  <p>
+    <a href="https://github.com/agustinustheo/plugctl/actions/workflows/tests.yml"><img src="https://github.com/agustinustheo/plugctl/actions/workflows/tests.yml/badge.svg?branch=main" alt="tests" /></a>
+    <a href="pyproject.toml"><img src=".github/badges/python.svg" alt="Python 3.9 or newer" /></a>
+    <a href="#tuya-plugs"><img src=".github/badges/firmware.svg" alt="Tuya v3.5 and ESPHome firmware" /></a>
+    <a href="LICENSE"><img src=".github/badges/license.svg" alt="MIT license" /></a>
+  </p>
+</div>
 
-Local-only command-line tool and SQLite power logger for smart plugs. It works
-with two kinds of firmware: the original Tuya v3.5 firmware and ESPHome. All
-requests stay on the local network.
+plugctl works with two kinds of firmware: the original Tuya v3.5 firmware and
+ESPHome. All requests stay on the local network.
 
 You use the same commands for both. The `backend` setting of each plug in
 `devices.json` tells plugctl which firmware the plug has, so one installation
@@ -99,3 +108,7 @@ plugctl usage --today --rate 1444.70 --currency IDR
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+## License
+
+[MIT](LICENSE)
