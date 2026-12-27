@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.server
+import io
 import json
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import threading
+import types
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,6 +162,91 @@ class PlugctlTests(unittest.TestCase):
             self.assertEqual(len(parsed), 2)
 
 
+class FakeTuyaPlug:
+    """Answers like tinytuya.OutletDevice for one plug with Tuya firmware."""
+
+    dps = {}
+    made = []
+    lost_answers = 0
+
+    def __init__(self, **options):
+        self.made.append(options)
+
+    def set_socketTimeout(self, seconds):
+        pass
+
+    def set_socketRetryLimit(self, limit):
+        pass
+
+    def status(self):
+        return {"dps": dict(self.dps)}
+
+    def set_value(self, dp, value):
+        return self.set_multiple_values({dp: value})
+
+    def set_multiple_values(self, values):
+        self.dps.update(values)
+        if FakeTuyaPlug.lost_answers:
+            FakeTuyaPlug.lost_answers -= 1
+            return {"Error": "Timeout Waiting for Device"}
+        return {"dps": values}
+
+
+class TuyaTests(unittest.TestCase):
+    def setUp(self):
+        FakeTuyaPlug.dps = {"1": True, "9": 0, "17": 1234, "18": 145, "19": 325, "20": 2204, "38": "memory", "39": "relay"}
+        FakeTuyaPlug.made = []
+        FakeTuyaPlug.lost_answers = 0
+        patch = mock.patch.object(plugctl, "tinytuya", types.SimpleNamespace(OutletDevice=FakeTuyaPlug))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.dev = SAMPLE_DEVICES[0]
+
+    def test_a_plug_without_a_backend_is_read_with_the_tuya_protocol(self):
+        self.assertNotIn("backend", self.dev)
+        row = plugctl.query_one(1, self.dev, timeout=1.0, retries=1)
+        self.assertEqual(FakeTuyaPlug.made, [
+            {"dev_id": "dev-id-1", "address": "192.0.2.10", "local_key": "0123456789abcdef", "version": 3.5},
+        ])
+        self.assertEqual((row["backend"], row["ok"], row["on"]), ("tuya", True, True))
+        self.assertEqual((row["power_w"], row["current_ma"], row["voltage_v"], row["energy_kwh"]), (32.5, 145, 220.4, 1.234))
+
+    def test_off_on_and_toggle_change_the_relay(self):
+        self.assertFalse(plugctl.set_dps_one(1, self.dev, {plugctl.DP_SWITCH: False}, 1.0, 1)["on"])
+        self.assertTrue(plugctl.set_dps_one(1, self.dev, {plugctl.DP_SWITCH: True}, 1.0, 1)["on"])
+        self.assertFalse(plugctl.toggle_one(1, self.dev, 1.0, 1)["on"])
+
+    def test_toggle_switches_one_time_when_the_first_answer_is_lost(self):
+        FakeTuyaPlug.lost_answers = 1
+        self.assertFalse(plugctl.toggle_one(1, self.dev, 1.0, 3)["on"])
+
+    def test_countdown_and_config_reach_the_plug(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "devices.json"
+            path.write_text(json.dumps([self.dev]))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(plugctl.main(["--config", str(path), "countdown", "plug1", "60"]), 0)
+                self.assertEqual(plugctl.main([
+                    "--config", str(path), "config", "plug1", "--power-on", "off", "--led", "none", "--child-lock", "on",
+                ]), 0)
+        self.assertEqual([FakeTuyaPlug.dps[k] for k in ("9", "38", "39", "40")], [60, "off", "none", True])
+
+
+class ConfigTests(unittest.TestCase):
+    def test_an_unknown_backend_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "devices.json"
+            path.write_text(json.dumps([{**SAMPLE_DEVICES[0], "backend": "esphom"}]))
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+                plugctl.load_devices(path)
+        self.assertIn("unknown backend 'esphom'", errors.getvalue())
+
+    def test_the_example_shows_one_plug_of_each_backend(self):
+        devices = plugctl.load_devices(ROOT / "devices.example.json")
+        self.assertEqual([plugctl.backend(d) for d in devices], ["tuya", "esphome"])
+
+
 class FakeESPHome(http.server.BaseHTTPRequestHandler):
     """Answers like the ESPHome web_server REST API of one plug."""
 
@@ -189,8 +278,6 @@ class FakeESPHome(http.server.BaseHTTPRequestHandler):
         actions = {relay + "/turn_on": True, relay + "/turn_off": False}
         if path in actions:
             self.state[relay] = actions[path]
-        elif path == relay + "/toggle":
-            self.state[relay] = not self.state[relay]
         else:
             self._send(404, {})
             return
@@ -248,7 +335,7 @@ class ESPHomeTests(unittest.TestCase):
     def test_tuya_only_settings_are_refused(self):
         row = plugctl.set_dps_one(1, self.dev, {plugctl.DP_COUNTDOWN: 60}, 2.0, 1)
         self.assertFalse(row["ok"])
-        self.assertIn("not supported", row["error"])
+        self.assertIn("only with Tuya", row["error"])
 
     def test_an_unreachable_plug_gives_an_error_row(self):
         self.dev["ip"] = "127.0.0.1:9"

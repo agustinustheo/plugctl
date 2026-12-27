@@ -26,6 +26,8 @@ try:
 except ImportError:  # Allows offline unit tests of storage/usage helpers
     tinytuya = None
 
+BACKENDS = ("tuya", "esphome")  # The firmware of a plug; "tuya" is the default
+
 DEFAULT_CONFIG_PATHS = [
     Path.home() / ".config" / "plugctl" / "devices.json",
     Path(__file__).resolve().parent / "devices.json",
@@ -122,6 +124,14 @@ def load_devices(config_path: Path) -> list[dict[str, Any]]:
     if not isinstance(data, list) or not data:
         print(f"Error: no devices defined in {config_path}", file=sys.stderr)
         sys.exit(1)
+    for index, dev in enumerate(data, start=1):
+        if backend(dev) not in BACKENDS:
+            print(
+                f"Error: plug {index} in {config_path} has the unknown backend "
+                f"'{dev['backend']}'. Use one of: {', '.join(BACKENDS)}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
     return data
 
 
@@ -261,7 +271,7 @@ def esphome_call(fn) -> dict[str, Any]:
 
 
 def esphome_switch(dev: dict[str, Any], action: str, timeout: float) -> dict[str, Any]:
-    """POST turn_on, turn_off or toggle to the relay, then read the plug again."""
+    """POST turn_on or turn_off to the relay, then read the plug again."""
     names = {**ESPHOME_ENTITIES, **dev.get("entities", {})}
     esphome_request(dev, "switch", names["switch"], action, timeout)
     return esphome_status(dev, timeout)
@@ -342,7 +352,7 @@ def set_dps_one(
     def _call():
         if backend(dev) == "esphome":
             if set(payload) != {DP_SWITCH}:
-                return {"Error": "not supported by the ESPHome backend (only on and off)"}
+                return {"Error": "countdown and config work only with Tuya firmware, and this plug has ESPHome"}
             action = "turn_on" if payload[DP_SWITCH] else "turn_off"
             return esphome_call(lambda: esphome_switch(dev, action, timeout))
         client = make_client(dev, timeout)
@@ -358,21 +368,12 @@ def set_dps_one(
 
 
 def toggle_one(idx: int, dev: dict[str, Any], timeout: float, retries: int) -> dict[str, Any]:
-    def _call():
-        if backend(dev) == "esphome":
-            return esphome_call(lambda: esphome_switch(dev, "toggle", timeout))
-        client = make_client(dev, timeout)
-        st = client.status()
-        if not isinstance(st, dict) or "dps" not in st:
-            return st
-        current = bool(st["dps"].get(DP_SWITCH, False))
-        res = client.set_value(DP_SWITCH, not current)
-        if isinstance(res, dict) and "Error" in res:
-            return res
-        return client.status()
-
-    raw = with_retry(_call, retries=retries)
-    return parse_status(idx, dev, raw)
+    """Read the plug, then set the opposite state. A retry sets the same state again, so that a
+    lost answer cannot switch the plug two times."""
+    row = query_one(idx, dev, timeout, retries)
+    if not row["ok"]:
+        return row
+    return set_dps_one(idx, dev, {DP_SWITCH: not row["on"]}, timeout, retries)
 
 
 def run_parallel(items: list[tuple[int, dict[str, Any]]], worker) -> list[dict[str, Any]]:
@@ -874,12 +875,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_toggle.add_argument("target", help="Plug index, alias, name, IP, or 'all'")
     p_toggle.add_argument("--json", action="store_true", dest="as_json")
 
-    p_cd = sub.add_parser("countdown", help="Set hardware countdown timer in seconds (0 cancels)")
+    p_cd = sub.add_parser("countdown", help="Set hardware countdown timer in seconds, 0 cancels (Tuya firmware only)")
     p_cd.add_argument("target", help="Plug index, alias, name, IP, or 'all'")
     p_cd.add_argument("seconds", type=int, help="Seconds (0 to 86400)")
     p_cd.add_argument("--json", action="store_true", dest="as_json")
 
-    p_cfg = sub.add_parser("config", help="Configure plug hardware settings")
+    p_cfg = sub.add_parser("config", help="Configure plug hardware settings (Tuya firmware only)")
     p_cfg.add_argument("target", help="Plug index, alias, name, IP, or 'all'")
     p_cfg.add_argument("--power-on", choices=["off", "on", "memory"], help="Relay state after power outage")
     p_cfg.add_argument("--led", choices=["relay", "pos", "none"], help="Indicator LED mode")

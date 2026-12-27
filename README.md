@@ -1,10 +1,23 @@
 # plugctl
 
-Local-only command-line tool and SQLite power logger for smart plugs with
-Tuya v3.5 firmware or ESPHome firmware. All requests stay on the local network.
-Tuya plugs use TCP port 6668. No cloud access is needed after initial key
-extraction. ESPHome plugs use the HTTP API of the ESPHome `web_server`
-component on port 80.
+Local-only command-line tool and SQLite power logger for smart plugs. It works
+with two kinds of firmware: the original Tuya v3.5 firmware and ESPHome. All
+requests stay on the local network.
+
+You use the same commands for both. The `backend` setting of each plug in
+`devices.json` tells plugctl which firmware the plug has, so one installation
+can control a mix of the two.
+
+| | Tuya firmware | ESPHome firmware |
+|---|---|---|
+| `backend` | `tuya` (default) | `esphome` |
+| Connection | Tuya v3.5 protocol, TCP port 6668 | HTTP API of the `web_server` component, port 80 |
+| Needs | Device ID and 16-character local key | `web_server` in the ESPHome configuration |
+| `status`, `on`, `off`, `toggle`, `watch` | Yes | Yes |
+| `record`, `daemon`, `usage` | Yes | Yes |
+| `countdown`, `config` | Yes | No |
+
+Tuya plugs need no cloud access after you get the local key.
 
 ## Features
 
@@ -21,7 +34,7 @@ component on port 80.
 1. Run `./install.sh` to create the isolated Python environment in
    `~/.local/share/plugctl/.venv` and install `~/.local/bin/plugctl`.
 2. Copy `devices.example.json` to `~/.config/plugctl/devices.json` with mode
-   `600` and fill in each plug's IP, device ID, and 16-character local key.
+   `600` and fill in each plug. The file has one example for each firmware.
 3. Optional: create `~/.config/plugctl/usage.env` to set remote logger failover
    hosts or a default tariff:
 
@@ -31,11 +44,18 @@ PLUGCTL_USAGE_HOSTS="host-primary,host-backup"
 # PLUGCTL_CURRENCY="IDR"
 ```
 
+## Tuya plugs
+
+Set `id` to the Tuya device ID and `key` to the local key. `version` is the
+protocol version (default `3.5`). A plug without a `backend` setting is a Tuya
+plug, so an older `devices.json` works without changes.
+
 ## ESPHome plugs
 
 Set `"backend": "esphome"` for a plug with ESPHome firmware. It needs no `key`
-and no `version`. Keep the old `id` of a plug that had Tuya firmware, so that
-its new samples continue its history in the database.
+and no `version`. The `id` can be any unique text. If the plug had Tuya firmware
+before, keep its old `id`, so that its new samples continue its history in the
+database.
 
 plugctl reads the entities `Power Outlet` (switch), `Power`, `Current`,
 `Voltage` and `Energy` (sensors) and `LED Mode` (select). If the names on your
@@ -52,9 +72,6 @@ plug are different, set them in `entities`:
   "entities": {"switch": "Relay"}
 }
 ```
-
-`status`, `on`, `off`, `toggle`, `watch`, `record` and `daemon` work with
-ESPHome plugs. `countdown` and `config` work only with Tuya plugs.
 
 Set `"calibrated": false` while the power meter of a plug is not calibrated.
 Then `status` marks the plug with `*`, `record` and `daemon` store each sample
