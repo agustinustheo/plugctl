@@ -55,6 +55,9 @@ ESPHOME_ENTITIES = {
     "energy": "Energy",
     "led": "LED Mode",
 }
+# The small web server of a plug drops a connection that comes directly after the last one. The
+# system then tries again after 1 to 3 seconds, so a short wait makes a reading much faster.
+ESPHOME_PAUSE_S = 0.04
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS samples (
@@ -215,8 +218,11 @@ def esphome_request(dev: dict[str, Any], kind: str, entity: str, action: str | N
         method="POST" if action else "GET",
         data=b"" if action else None,
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+    finally:
+        time.sleep(ESPHOME_PAUSE_S)
     return json.loads(body) if body.strip() else {}
 
 
